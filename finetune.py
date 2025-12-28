@@ -24,7 +24,8 @@ import torchvision.utils
 from torch.nn.parallel import DistributedDataParallel as NativeDDP
 
 from timm.data import create_dataset, resolve_data_config, Mixup, FastCollateMixup, AugMixDataset
-from timm.models import resume_checkpoint, load_checkpoint, convert_splitbn_model, model_parameters
+from timm.models import resume_checkpoint, load_checkpoint, model_parameters
+from timm.layers import convert_splitbn_model  # new in timm 1.0+
 from timm.utils import *
 from timm.loss import LabelSmoothingCrossEntropy, SoftTargetCrossEntropy, JsdCrossEntropy
 from timm.optim import create_optimizer_v2, optimizer_kwargs
@@ -34,6 +35,9 @@ from data.loader import create_loader
 from models.factory import create_model, safe_model_name
 from scheduler.scheduler_factory import create_scheduler
 from utils.summary import original_update_summary
+
+import numpy as np
+from sklearn.metrics import confusion_matrix
 
 try:
     from apex import amp
@@ -68,7 +72,7 @@ parser.add_argument('--dataset', '-d', metavar='NAME', default='',
                     help='dataset type (default: ImageFolder/ImageTar if empty)')
 parser.add_argument('--train-split', metavar='NAME', default='train',
                     help='dataset train split (default: train)')
-parser.add_argument('--val-split', metavar='NAME', default='validation',
+parser.add_argument('--val-split', metavar='NAME', default='val',
                     help='dataset validation split (default: validation)')
 parser.add_argument('--model', default='deit_tiny_patch16_224', type=str, metavar='MODEL',
                     help='Name of model to train (default: deit_tiny_patch16_224)')
@@ -490,8 +494,9 @@ def main():
     elif args.smoothing:
         train_loss_fn = LabelSmoothingCrossEntropy(smoothing=args.smoothing).cuda()
     else:
-        train_loss_fn = nn.CrossEntropyLoss().cuda()
-    validate_loss_fn = nn.CrossEntropyLoss().cuda()
+        print("Using weighted CrossEntropyLoss")
+        train_loss_fn = nn.CrossEntropyLoss(weight=torch.tensor([0.016129032258064516, 0.014285714285714285, 0.004739336492890996, 0.0017391304347826088, 0.004132231404958678, 0.004901960784313725, 0.023255813953488372, 0.019230769230769232, 0.00390625, 0.00546448087431694, 0.001, 0.001, 0.003787878787878788, 0.029411764705882353, 0.001, 0.005847953216374269, 0.007692307692307693, 0.013333333333333334, 0.0034602076124567475, 0.004830917874396135, 0.006172839506172839, 0.013333333333333334, 0.007407407407407408, 0.005050505050505051, 0.007575757575757576, 0.007042253521126761, 0.037037037037037035, 0.03333333333333333, 0.001059322033898305, 0.011111111111111112, 0.002881844380403458, 0.005952380952380952])).cuda()
+    validate_loss_fn = nn.CrossEntropyLoss(weight=torch.tensor([0.016129032258064516, 0.014285714285714285, 0.004739336492890996, 0.0017391304347826088, 0.004132231404958678, 0.004901960784313725, 0.023255813953488372, 0.019230769230769232, 0.00390625, 0.00546448087431694, 0.001, 0.001, 0.003787878787878788, 0.029411764705882353, 0.001, 0.005847953216374269, 0.007692307692307693, 0.013333333333333334, 0.0034602076124567475, 0.004830917874396135, 0.006172839506172839, 0.013333333333333334, 0.007407407407407408, 0.005050505050505051, 0.007575757575757576, 0.007042253521126761, 0.037037037037037035, 0.03333333333333333, 0.001059322033898305, 0.011111111111111112, 0.002881844380403458, 0.005952380952380952])).cuda()
 
     # setup checkpoint saver and eval metric tracking
     eval_metric = args.eval_metric
@@ -557,6 +562,42 @@ def main():
         pass
     if best_metric is not None:
         _logger.info('*** Best metric: {0} (epoch {1})'.format(best_metric, best_epoch))
+
+
+@torch.no_grad()
+def calculate_per_class_accuracy(model, loader, args, num_classes=None, amp_autocast=suppress):
+    """
+    calculate top-1 acc for each class and return macro-average -- class average accuracy
+    """
+    if num_classes is None:
+        num_classes = args.num_classes
+
+    model.eval()
+    all_preds = []
+    all_targets = []
+
+    for input, target in loader:
+        if not args.prefetcher:
+            input = input.cuda()
+            target = target.cuda()
+
+        with amp_autocast():
+            output = model(input)
+            if isinstance(output, (tuple, list)):
+                output = output[0]
+
+        pred = output.argmax(dim=1)
+        all_preds.append(pred.cpu())
+        all_targets.append(target.cpu())
+
+    all_preds = torch.cat(all_preds).numpy()
+    all_targets = torch.cat(all_targets).numpy()
+
+    cm = confusion_matrix(all_targets, all_preds, labels=np.arange(num_classes))
+    per_class_acc = cm.diagonal() / (cm.sum(axis=1) + 1e-8)     # eps = 1e-8 to avoid zero division
+    class_avg_acc = per_class_acc.mean() * 100.0   # macro-average
+
+    return class_avg_acc, per_class_acc
 
 
 def train_one_epoch(
@@ -717,6 +758,20 @@ def validate(model, loader, loss_fn, args, amp_autocast=suppress, log_suffix='')
                         loss=losses_m, top1=top1_m, top5=top5_m))
 
     metrics = OrderedDict([('loss', losses_m.avg), ('top1', top1_m.avg), ('top5', top5_m.avg)])
+
+    # === Add class-average accuracy ===
+    if args.rank == 0:
+        try:
+            class_avg_acc, per_class = calculate_per_class_accuracy(
+                model, loader, args, num_classes=args.num_classes, amp_autocast=amp_autocast)
+            metrics['class_avg'] = class_avg_acc
+            _logger.info(f' * Class-Average Acc {class_avg_acc:.3f}')
+        except Exception as e:
+            _logger.warning(f"Failed to compute class-average acc: {e}")
+            metrics['class_avg'] = 0.0
+    else:
+        metrics['class_avg'] = 0.0
+    # ======================================
 
     return metrics
 
